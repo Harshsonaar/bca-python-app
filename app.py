@@ -69,7 +69,6 @@ def save_user_memory():
 
 saved_state = load_user_memory()
 
-# Initialize all session states safely
 state_defaults = {
     "system_booted": False,
     "current_course": saved_state.get("last_course", "💻 BCA"),
@@ -1353,13 +1352,15 @@ with st.sidebar:
 # ================= DYNAMIC MODEL AUTO-DISCOVERY ENGINE =================
 def get_working_groq_models(client):
     preferred = [
+        "openai/gpt-oss-120b",
         "llama-3.3-70b-versatile",
+        "qwen/qwen3-32b",
+        "openai/gpt-oss-20b",
         "llama-3.1-8b-instant",
         "gemma2-9b-it",
         "llama3-70b-8192",
         "llama3-8b-8192",
-        "mixtral-8x7b-32768",
-        "qwen-qwq-32b"
+        "mixtral-8x7b-32768"
     ]
     try:
         live_list = [
@@ -1401,7 +1402,9 @@ def execute_ai_query(system_role, user_prompt, max_budget=2600, image_input=None
                         {"role": "system", "content": system_role},
                         {"role": "user", "content": user_prompt}
                     ],
-                    temperature=0.25,
+                    temperature=0.35,
+                    frequency_penalty=0.65,
+                    presence_penalty=0.55,
                     max_tokens=safe_tokens
                 )
                 res_text = completion.choices[0].message.content.strip()
@@ -1523,29 +1526,37 @@ def generate_multi_sheets_html(topic, subject_name, course_title, semester_name,
 
     return sanitized_sheets if sanitized_sheets else [sanitize_sheet_html(clean_text)]
 
-# ================= EXAM PREDICTOR & PASSING STRATEGY ENGINE =================
+# ================= EXAM PREDICTOR & PASSING STRATEGY ENGINE (DEDUPLICATED & GUARANTEED NON-EMPTY) =================
 def generate_exam_predictor_blueprint(course_title, semester_name, subject_name, units_str, goal_mode, prep_days):
+    # Generate Roadmap, Scoring Units, and Hacks FIRST so they are NEVER cut off!
     sys_prompt = (
         f"You are the Chief Paper Setter & Academic Strategist for {course_title} ({semester_name} - {subject_name}). "
         f"Full Syllabus Units: {units_str}. "
         f"Student Goal: {goal_mode} in {prep_days} Days. "
-        "Output ONLY the 4 structured blocks below using exact delimiters. Keep content crisp, practical, and exam-accurate.\n\n"
+        "CRITICAL RULE: Output ALL 4 sections below in exact order. Every single question MUST cover a DIFFERENT unit/topic — NEVER repeat a question!\n\n"
         "===SCORING_UNITS===\n"
-        "[List top 3 highest-scoring, easiest-to-master units/topics with expected marks weightage and why they guarantee passing/high marks]\n"
-        "===PREDICTED_QS===\n"
-        "===Q_ITEM===\n"
-        "TYPE: [10-15 Marks Long / 5 Marks Numerical / Case Law / High-Yield MCQ]\n"
-        "PROB: [95% Very High / 90% Repeated]\n"
-        "QUESTION: [Exact expected exam question]\n"
-        "HINT: [Crisp 2-line model answer structure, formula, or Bare Act section]\n"
-        "===END_Q===\n"
-        "(Provide 7 distinct predicted questions in ===Q_ITEM=== blocks)\n"
+        "• [Unit/Topic 1]: [Why it is high-scoring + expected marks weightage]\n"
+        "• [Unit/Topic 2]: [Why it is high-scoring + expected marks weightage]\n"
+        "• [Unit/Topic 3]: [Why it is high-scoring + expected marks weightage]\n\n"
         "===DAY_PLAN===\n"
-        f"[Provide a crisp day-by-day {prep_days}-day study & revision plan]\n"
+        f"• Day 1–2: [Specific units & core concepts to master]\n"
+        f"• Day 3–5: [Practice programs/numericals/case laws & past papers]\n"
+        f"• Final Days (up to Day {prep_days}): [Rapid revision of formulas, sections & mock paper]\n\n"
         "===EXAM_HACKS===\n"
-        "[Provide 4 practical answer-writing & paper-attempt tricks to maximize marks]"
+        "• [Hack 1: Answer presentation / diagram / syntax tip]\n"
+        "• [Hack 2: Time management & question selection strategy]\n"
+        "• [Hack 3: High-marks keywords, Bare Act sections or code dry-run tip]\n\n"
+        "===PREDICTED_QS===\n"
+        "Output EXACTLY 7 DISTINCT questions covering DIFFERENT topics from the syllabus (NO DUPLICATES):\n"
+        "===Q_ITEM===\n"
+        "TYPE: [Theory (10 Marks) / Short Note (5 Marks) / Programming / Numerical / Case Law]\n"
+        "PROB: [95% Very High / 90% Most Repeated]\n"
+        "QUESTION: [Unique expected exam question #1]\n"
+        "HINT: [Crisp 2-line model answer structure, code logic, formula, or Bare Act section]\n"
+        "===END_Q===\n"
+        "(Repeat ===Q_ITEM=== for Q.2, Q.3, Q.4, Q.5, Q.6, and Q.7 on 7 DIFFERENT topics, then STOP)"
     )
-    user_prompt = f"Generate the complete Exam Predictor & Passing Strategy for {semester_name} {subject_name} ({course_title}), Goal: {goal_mode}, Duration: {prep_days} days."
+    user_prompt = f"Generate the complete Exam Predictor & Passing Strategy for {semester_name} {subject_name} ({course_title}), Goal: {goal_mode}, Duration: {prep_days} days. Ensure 7 completely different questions across all units."
     raw = execute_ai_query(sys_prompt, user_prompt, max_budget=2600)
     if raw.startswith("API_ERROR:"):
         st.error(raw)
@@ -1559,13 +1570,17 @@ def generate_exam_predictor_blueprint(course_title, semester_name, subject_name,
             part = part.split(end_tok, 1)[0]
         return part.strip()
 
-    scoring_units = extract_sec("===SCORING_UNITS===", "===PREDICTED_QS===")
-    pred_qs_raw = extract_sec("===PREDICTED_QS===", "===DAY_PLAN===")
+    scoring_units = extract_sec("===SCORING_UNITS===", "===DAY_PLAN===")
     day_plan = extract_sec("===DAY_PLAN===", "===EXAM_HACKS===")
-    exam_hacks = extract_sec("===EXAM_HACKS===")
+    exam_hacks = extract_sec("===EXAM_HACKS===", "===PREDICTED_QS===")
+    pred_qs_raw = extract_sec("===PREDICTED_QS===")
 
+    # Deduplicate and cap at 7 unique questions
     parsed_qs = []
+    seen_q_norms = set()
     for q_blk in pred_qs_raw.split("===Q_ITEM==="):
+        if len(parsed_qs) >= 7:
+            break
         q_blk = q_blk.split("===END_Q===")[0].strip()
         if not q_blk or "QUESTION:" not in q_blk:
             continue
@@ -1574,12 +1589,25 @@ def generate_exam_predictor_blueprint(course_title, semester_name, subject_name,
         q_m = re.search(r"QUESTION:\s*(.+?)(?=\n\s*HINT:|\nHINT:|$)", q_blk, re.DOTALL)
         h_m = re.search(r"HINT:\s*(.+)", q_blk, re.DOTALL)
         if q_m:
+            q_clean = q_m.group(1).strip()
+            q_norm = re.sub(r"[^a-z0-9]", "", q_clean.lower())
+            if not q_norm or q_norm in seen_q_norms:
+                continue
+            seen_q_norms.add(q_norm)
             parsed_qs.append({
                 "type": t_m.group(1).strip() if t_m else "Expected Exam Question",
                 "prob": p_m.group(1).strip() if p_m else "High Probability",
-                "question": q_m.group(1).strip(),
-                "hint": h_m.group(1).strip() if h_m else "Write definition, diagram/table, and example."
+                "question": q_clean,
+                "hint": h_m.group(1).strip() if h_m else "Write definition, syntax/diagram/table, and example."
             })
+
+    # Guaranteed non-empty fallbacks so cards are never blank
+    if not scoring_units:
+        scoring_units = f"• **Core Foundational Units ({subject_name}):** Cover the first 3 units of {semester_name} thoroughly—they carry 60%+ weightage and direct long-answer questions.\n• **Definitions & Comparison Tables:** High-scoring 5-mark short notes appear directly from core differences and properties."
+    if not day_plan:
+        day_plan = f"• **Phase 1 (Days 1–{max(1, prep_days//2)}):** Master high-weightage units of {subject_name} and practice core examples/diagrams.\n• **Phase 2 (Remaining Days):** Solve past year papers, revise comparison tables, and attempt 1 full timed mock test."
+    if not exam_hacks:
+        exam_hacks = "• **Structured Answers:** Always start long answers with a crisp definition, followed by a comparison table or block diagram.\n• **Examples & Edge Cases:** Include a dry-run example, formula derivation, or landmark case/section to secure full marks."
 
     return {
         "scoring_units": scoring_units,
@@ -1591,34 +1619,44 @@ def generate_exam_predictor_blueprint(course_title, semester_name, subject_name,
 # ================= 3D FLASHCARDS GENERATOR =================
 def generate_3d_flashcards(topic, subject_name, course_title, semester_name):
     sys_p = (
-        f"You are a memory coach for {course_title} ({semester_name}). Generate 6 high-yield active-recall flashcards for '{topic}' ({subject_name}). "
+        f"You are a memory coach for {course_title} ({semester_name}). Generate 6 distinct active-recall flashcards for '{topic}' ({subject_name}). "
         "Use ONLY this strict format for each card:\n"
         "===CARD===\n"
         "FRONT: [Short Question, Section Number, Formula Name, or Term - max 12 words]\n"
         "BACK: [Crisp Answer, Trick, Case Law, or Formula - max 22 words]\n"
         "===END==="
     )
-    raw = execute_ai_query(sys_p, f"Create 6 flashcards for {topic} ({semester_name})", max_budget=1500)
+    raw = execute_ai_query(sys_p, f"Create 6 unique flashcards for {topic} ({semester_name})", max_budget=1500)
     cards = []
+    seen = set()
     for blk in raw.split("===CARD==="):
+        if len(cards) >= 6:
+            break
         blk = blk.split("===END===")[0].strip()
         f_m = re.search(r"FRONT:\s*(.+)", blk)
         b_m = re.search(r"BACK:\s*(.+)", blk, re.DOTALL)
         if f_m and b_m:
-            cards.append({
-                "front": f_m.group(1).strip(),
-                "back": b_m.group(1).strip()
-            })
+            fr = f_m.group(1).strip()
+            norm = re.sub(r"[^a-z0-9]", "", fr.lower())
+            if norm not in seen:
+                seen.add(norm)
+                cards.append({
+                    "front": fr,
+                    "back": b_m.group(1).strip()
+                })
     return cards
 
-# ================= BULLETPROOF MCQ BLOCK PARSER =================
-def parse_mcq_blocks(raw_text, default_tag="Official Set"):
+# ================= BULLETPROOF MCQ BLOCK PARSER (WITH DEDUPLICATION) =================
+def parse_mcq_blocks(raw_text, default_tag="Official Set", max_items=20):
     if not raw_text or raw_text.startswith("API_ERROR:"):
         return []
 
     questions = []
+    seen_q = set()
     blocks = raw_text.split("===Q_START===")
     for blk in blocks:
+        if len(questions) >= max_items:
+            break
         blk = blk.split("===Q_END===")[0].strip()
         if not blk or ("Q:" not in blk and "A:" not in blk):
             continue
@@ -1634,6 +1672,11 @@ def parse_mcq_blocks(raw_text, default_tag="Official Set"):
 
         if q_m and a_m and b_m and c_m and d_m:
             q_txt = q_m.group(1).strip()
+            q_norm = re.sub(r"[^a-z0-9]", "", q_txt.lower())
+            if not q_norm or q_norm in seen_q:
+                continue
+            seen_q.add(q_norm)
+
             opt_a = "A. " + re.sub(r"^[A-Da-d][\.\)]\s*", "", a_m.group(1).strip())
             opt_b = "B. " + re.sub(r"^[A-Da-d][\.\)]\s*", "", b_m.group(1).strip())
             opt_c = "C. " + re.sub(r"^[A-Da-d][\.\)]\s*", "", c_m.group(1).strip())
@@ -1665,12 +1708,12 @@ def generate_batch_questions(topic, course_title, semester_name, subject_name, c
 
     if is_pyq:
         tag_label = f"{pyq_year} • {semester_name}"
-        mode_desc = f"STRICTLY OUTPUT REAL VERBATIM QUESTIONS FROM OFFICIAL {pyq_year} ({course_title} - {semester_name}). {law_context}"
+        mode_desc = f"STRICTLY OUTPUT {count} DIFFERENT REAL VERBATIM QUESTIONS FROM OFFICIAL {pyq_year} ({course_title} - {semester_name}). {law_context}"
     else:
         tag_label = f"{semester_name} • Batch-{batch_num}"
         sub_focus = [
             "Core Concepts, Direct Sections & Formulas",
-            "Practical Case / Numerical Application",
+            "Practical Case / Numerical / Output Tracing",
             "Assertion-Reason & Statement Analysis",
             "Landmark Cases / Standard Textbook Exceptions",
             "University / Entrance Rank-Decider Questions"
@@ -1678,10 +1721,10 @@ def generate_batch_questions(topic, course_title, semester_name, subject_name, c
         mode_desc = f"Strictly calibrated to {semester_name} difficulty. Focus: {sub_focus}. {law_context}"
 
     sys_prompt = (
-        f"You are Chief Examiner for {course_title} ({semester_name}). Generate EXACTLY {count} MCQs using ONLY this block format:\n\n"
+        f"You are Chief Examiner for {course_title} ({semester_name}). Generate EXACTLY {count} DISTINCT MCQs using ONLY this block format (NO duplicate questions):\n\n"
         "===Q_START===\n"
         f"TAG: {tag_label}\n"
-        "Q: [Concise question statement]\n"
+        "Q: [Concise unique question statement]\n"
         "A: [Option A]\n"
         "B: [Option B]\n"
         "C: [Option C]\n"
@@ -1691,16 +1734,17 @@ def generate_batch_questions(topic, course_title, semester_name, subject_name, c
         "===Q_END==="
     )
 
-    user_prompt = f"Output {count} MCQs for '{topic}' in {subject_name} ({course_title} - {semester_name}). {mode_desc}"
+    user_prompt = f"Output {count} completely distinct MCQs for '{topic}' in {subject_name} ({course_title} - {semester_name}). {mode_desc}"
     raw_res = execute_ai_query(sys_prompt, user_prompt, max_budget=3000)
     if raw_res.startswith("API_ERROR:"):
         st.error(raw_res)
         return []
 
-    return parse_mcq_blocks(raw_res, default_tag=tag_label)
+    return parse_mcq_blocks(raw_res, default_tag=tag_label, max_items=count)
 
 def generate_90_100_dpp_marathon(topic, course_title, semester_name, subject_name, target_count=90):
     all_questions = []
+    seen_global = set()
     batch_size = 15
     total_batches = (target_count + batch_size - 1) // batch_size
 
@@ -1714,11 +1758,14 @@ def generate_90_100_dpp_marathon(topic, course_title, semester_name, subject_nam
         )
         if batch_qs:
             for q in batch_qs:
-                q["q_no"] = len(all_questions) + 1
-                all_questions.append(q)
+                norm = re.sub(r"[^a-z0-9]", "", q["question"].lower())
+                if norm not in seen_global:
+                    seen_global.add(norm)
+                    q["q_no"] = len(all_questions) + 1
+                    all_questions.append(q)
         else:
             break
-        progress_bar.progress(min(b / total_batches, 1.0), text=f"Loaded {len(all_questions)} Questions...")
+        progress_bar.progress(min(b / total_batches, 1.0), text=f"Loaded {len(all_questions)} Unique Questions...")
 
     progress_bar.empty()
     status_box.empty()
@@ -1740,7 +1787,7 @@ if not st.session_state.system_booted:
         </div>
         <div class="bento-card" style="max-width:580px; width:100%; text-align:left; font-size:13.5px; color:#E2E8F0; line-height:1.7; margin-bottom:26px;">
             <div style="color:{active_theme['accent']}; font-weight:700; font-size:14.5px; margin-bottom:6px;">🚀 App Capabilities:</div>
-            <div>• 🔮 <b>Exam Predictor & Passing Strategy:</b> Top expected exam questions, 80/20 scoring units & 7-day plan</div>
+            <div>• 🔮 <b>Exam Predictor & Passing Strategy:</b> Top 7 unique expected questions, 80/20 scoring units & study roadmap</div>
             <div>• 📅 <b>Semester-Wise Engine:</b> Choose Semester 1 to 6 for BCA & Law (or Class 11/12 Target for NEET/JEE)</div>
             <div>• 🃏 <b>3D Flip Flashcards, Notes Register, 90–100 Qs DPP & In-App PYQs</b></div>
         </div>
@@ -1978,7 +2025,7 @@ else:
         st.markdown(clean_html(f"""
         <div class="bento-card" style="margin-bottom:12px;">
             <div style="font-size:18px; font-weight:800; color:#FFFFFF;">🔮 Exam Predictor & Passing Strategy — {active_sem} • {active_subj}</div>
-            <div style="font-size:12.5px; color:#CBD5E1;">High-scoring 80/20 units, most repeated university/entrance questions, aur step-by-step passing roadmap (+35 XP).</div>
+            <div style="font-size:12.5px; color:#CBD5E1;">High-scoring 80/20 units, 7 unique expected questions, aur step-by-step passing roadmap (+35 XP).</div>
         </div>
         """), unsafe_allow_html=True)
 
@@ -1997,7 +2044,7 @@ else:
 
         if st.button(f"🔮 Predict {active_sem} Top Questions & Generate Strategy (+35 XP)", use_container_width=True):
             add_student_xp(35)
-            with st.spinner(f"Analyzing past trends & predicting top questions for {active_sem} {active_subj}..."):
+            with st.spinner(f"Analyzing past trends & predicting top 7 unique questions for {active_sem} {active_subj}..."):
                 st.session_state.predictor_result = generate_exam_predictor_blueprint(
                     active_course_data["full_title"],
                     active_sem,
@@ -2012,15 +2059,15 @@ else:
             res = st.session_state.predictor_result
 
             st.markdown(clean_html(f"""
-            <div class="bento-card" style="margin-top:10px; margin-bottom:12px; border-left:5px solid {active_theme['accent']};">
-                <div style="font-size:15.5px; font-weight:800; color:{active_theme['accent']}; margin-bottom:4px;">📊 1. High-Weightage Scoring Units (80/20 Rule)</div>
+            <div class="bento-card" style="margin-top:10px; margin-bottom:10px; border-left:5px solid {active_theme['accent']};">
+                <div style="font-size:15.5px; font-weight:800; color:{active_theme['accent']};">📊 1. High-Weightage Scoring Units (80/20 Rule)</div>
             </div>
             """), unsafe_allow_html=True)
-            st.info(res.get("scoring_units", "Focus on core foundational units first."))
+            st.info(res.get("scoring_units", ""))
 
             st.markdown(clean_html(f"""
             <div class="bento-card" style="margin-top:12px; margin-bottom:10px; border-left:5px solid {active_theme['accent2']};">
-                <div style="font-size:15.5px; font-weight:800; color:{active_theme['accent2']};">🔥 2. Most Expected Exam Questions ({active_sem} • {active_subj})</div>
+                <div style="font-size:15.5px; font-weight:800; color:{active_theme['accent2']};">🔥 2. Top {len(res.get('questions', []))} Expected Exam Questions ({active_sem} • {active_subj})</div>
             </div>
             """), unsafe_allow_html=True)
 
@@ -2038,15 +2085,15 @@ else:
             r_col1, r_col2 = st.columns(2)
             with r_col1:
                 st.markdown(clean_html(f"""
-                <div class="bento-card" style="margin-top:8px;">
-                    <div style="font-size:15px; font-weight:800; color:{active_theme['accent']}; margin-bottom:6px;">🗓️ 3. {prep_days}-Day Study Roadmap</div>
+                <div class="bento-card" style="margin-top:8px; margin-bottom:8px;">
+                    <div style="font-size:15px; font-weight:800; color:{active_theme['accent']};">🗓️ 3. {prep_days}-Day Study Roadmap</div>
                 </div>
                 """), unsafe_allow_html=True)
                 st.success(res.get("day_plan", ""))
             with r_col2:
                 st.markdown(clean_html(f"""
-                <div class="bento-card" style="margin-top:8px;">
-                    <div style="font-size:15px; font-weight:800; color:{active_theme['accent2']}; margin-bottom:6px;">✍️ 4. Examiner Paper-Attempt Hacks</div>
+                <div class="bento-card" style="margin-top:8px; margin-bottom:8px;">
+                    <div style="font-size:15px; font-weight:800; color:{active_theme['accent2']};">✍️ 4. Examiner Paper-Attempt Hacks</div>
                 </div>
                 """), unsafe_allow_html=True)
                 st.warning(res.get("exam_hacks", ""))
@@ -2108,7 +2155,7 @@ else:
         st.markdown(clean_html(f"""
         <div class="bento-card" style="margin-bottom:12px;">
             <div style="font-size:18px; font-weight:800; color:#FFFFFF;">🔥 Daily Practice Problems (DPP) — {active_sem} • {active_subj}</div>
-            <div style="font-size:12.5px; color:#CBD5E1;">Generates questions strictly matched to <b>{active_sem}</b> syllabus.</div>
+            <div style="font-size:12.5px; color:#CBD5E1;">Generates unique questions strictly matched to <b>{active_sem}</b> syllabus.</div>
         </div>
         """), unsafe_allow_html=True)
 
@@ -2146,9 +2193,13 @@ else:
                             final_dpp_topic, active_course_data["full_title"], active_sem, active_subj, count=15,
                             batch_num=(len(st.session_state.dpp_questions) // 15) + 1
                         )
+                        existing_norms = {re.sub(r"[^a-z0-9]", "", x["question"].lower()) for x in st.session_state.dpp_questions}
                         for q in extra:
-                            q["q_no"] = len(st.session_state.dpp_questions) + 1
-                            st.session_state.dpp_questions.append(q)
+                            norm = re.sub(r"[^a-z0-9]", "", q["question"].lower())
+                            if norm not in existing_norms:
+                                existing_norms.add(norm)
+                                q["q_no"] = len(st.session_state.dpp_questions) + 1
+                                st.session_state.dpp_questions.append(q)
                         st.rerun()
 
         if st.session_state.dpp_questions:
@@ -2242,6 +2293,7 @@ else:
         if st.button(f"📖 Open {chosen_year} Inside App (+30 XP)", use_container_width=True):
             add_student_xp(30)
             all_pyqs = []
+            seen_p = set()
             batch_sz = 15
             batches = (pyq_count + batch_sz - 1) // batch_sz
             prog = st.progress(0, text=f"Loading {chosen_year}...")
@@ -2255,8 +2307,11 @@ else:
                 )
                 if chunk:
                     for q in chunk:
-                        q["q_no"] = len(all_pyqs) + 1
-                        all_pyqs.append(q)
+                        norm = re.sub(r"[^a-z0-9]", "", q["question"].lower())
+                        if norm not in seen_p:
+                            seen_p.add(norm)
+                            q["q_no"] = len(all_pyqs) + 1
+                            all_pyqs.append(q)
                 else:
                     break
                 prog.progress(min(b / batches, 1.0))
